@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 
 	"github.com/dop251/goja"
 	"github.com/speakeasy-api/easytemplate/internal/utils"
@@ -56,13 +57,22 @@ type VM interface {
 
 // Templator extends the go text/template package to allow for sjs snippets.
 type Templator struct {
-	WriteFunc      WriteFunc
-	ReadFunc       ReadFunc
-	TmplFuncs      map[string]any
-	Debug          bool
+	WriteFunc WriteFunc
+	ReadFunc  ReadFunc
+	TmplFuncs map[string]any
+	Debug     bool
+	// FileScriptsOnly restricts inline script evaluation to the first pass of
+	// templates read through ReadFunc.
+	FileScriptsOnly bool
+	// LaterPassFuncs, when non-nil, is the complete set of template functions
+	// available on recursive passes after the first. On those passes an action
+	// must be a string literal or a plain call to one of these functions.
+	LaterPassFuncs []string
 	contextData    any
 	globalComputed goja.Value
 	baseTemplate   *template.Template
+	laterTemplate  *template.Template
+	laterFuncs     map[string]any
 	outFile        string
 }
 
@@ -71,6 +81,19 @@ type Templator struct {
 // by pointer, avoiding per-template reflect.ValueOf and map copying overhead.
 func (t *Templator) RebuildBaseTemplate() {
 	t.baseTemplate = template.New("__base__").Funcs(t.TmplFuncs)
+
+	t.laterTemplate = nil
+	t.laterFuncs = nil
+	if t.LaterPassFuncs != nil {
+		laterFuncs := make(map[string]any, len(t.LaterPassFuncs))
+		for _, name := range t.LaterPassFuncs {
+			if fn, ok := t.TmplFuncs[name]; ok {
+				laterFuncs[name] = fn
+			}
+		}
+		t.laterFuncs = laterFuncs
+		t.laterTemplate = template.New("__later__").Funcs(laterFuncs)
+	}
 }
 
 // SetContextData allows the setting of global context for templating.
@@ -120,13 +143,16 @@ func (t *Templator) TemplateString(ctx context.Context, vm VM, templatePath stri
 		return "", fmt.Errorf("failed to read template file: %w", err)
 	}
 
-	return t.TemplateStringInput(ctx, vm, templatePath, string(data), inputData)
+	return t.templateInput(ctx, vm, templatePath, string(data), inputData, true)
 }
 
 // TemplateStringInput will template the provided input string and return the output as a string.
-//
-//nolint:funlen
 func (t *Templator) TemplateStringInput(ctx context.Context, vm VM, name string, input string, inputData any) (out string, err error) {
+	return t.templateInput(ctx, vm, name, input, inputData, false)
+}
+
+//nolint:funlen
+func (t *Templator) templateInput(ctx context.Context, vm VM, name string, input string, inputData any, fromFile bool) (out string, err error) {
 	defer func() {
 		if e := recover(); e != nil {
 			err = fmt.Errorf("failed to render template: %s", e)
@@ -175,7 +201,7 @@ func (t *Templator) TemplateStringInput(ctx context.Context, vm VM, name string,
 			return "", fmt.Errorf("failed to set context: %w", err)
 		}
 
-		evaluated, replacedLines, err := t.evaluateInlineScripts(ctx, vm, name, input)
+		evaluated, replacedLines, err := t.evaluatePassScripts(ctx, vm, name, input, fromFile, i)
 		if err != nil {
 			return "", err
 		}
@@ -192,7 +218,7 @@ func (t *Templator) TemplateStringInput(ctx context.Context, vm VM, name string,
 			OutFile:           context.OutFile,
 		}
 
-		out, err = t.execTemplate(name, evaluated, tmplCtx, replacedLines)
+		out, err = t.execTemplate(name, evaluated, tmplCtx, replacedLines, i > 0)
 		if err != nil {
 			return "", err
 		}
@@ -211,6 +237,16 @@ func (t *Templator) TemplateStringInput(ctx context.Context, vm VM, name string,
 	}
 
 	return out, nil
+}
+
+// evaluatePassScripts evaluates inline scripts for a pass, unless
+// FileScriptsOnly is set and this is not the first pass of a file template.
+func (t *Templator) evaluatePassScripts(ctx context.Context, vm VM, name, input string, fromFile bool, pass int) (string, int, error) {
+	if t.FileScriptsOnly && (!fromFile || pass > 0) {
+		return input, 0, nil
+	}
+
+	return t.evaluateInlineScripts(ctx, vm, name, input)
 }
 
 func (t *Templator) evaluateInlineScripts(ctx context.Context, vm VM, templatePath, content string) (string, int, error) {
@@ -277,12 +313,18 @@ func getRecursiveComputedContext(vm VM) goja.Value {
 	return computedVal
 }
 
-func (t *Templator) execTemplate(name string, tmplContent string, data any, replacedLines int) (string, error) {
+func (t *Templator) execTemplate(name string, tmplContent string, data any, replacedLines int, laterPass bool) (string, error) {
 	if t.baseTemplate == nil {
 		t.RebuildBaseTemplate()
 	}
 
-	tmp, err := t.baseTemplate.New(name).Parse(tmplContent)
+	var tmp *template.Template
+	var err error
+	if laterPass && t.laterTemplate != nil {
+		tmp, err = t.parseLaterPass(name, tmplContent)
+	} else {
+		tmp, err = t.baseTemplate.New(name).Parse(tmplContent)
+	}
 	if err != nil {
 		if t.Debug {
 			//nolint:forbidigo
@@ -299,6 +341,101 @@ func (t *Templator) execTemplate(name string, tmplContent string, data any, repl
 	}
 
 	return buf.String(), nil
+}
+
+// parseLaterPass parses the content of a recursive pass and rejects anything
+// other than text, string literals and plain calls to LaterPassFuncs.
+func (t *Templator) parseLaterPass(name, tmplContent string) (*template.Template, error) {
+	trees, err := parse.Parse(name, tmplContent, "", "", t.laterFuncs)
+	if err != nil {
+		return nil, err
+	}
+
+	tree := trees[name]
+	if tree == nil || len(trees) != 1 {
+		return nil, fmt.Errorf("template: %s: template definitions are not permitted on a recursive pass", name)
+	}
+
+	if tree.Root != nil {
+		for _, node := range tree.Root.Nodes {
+			if err := t.checkLaterPassNode(name, node); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return t.laterTemplate.New(name).AddParseTree(name, tree)
+}
+
+func (t *Templator) checkLaterPassNode(name string, node parse.Node) error {
+	notPermitted := fmt.Errorf("template: %s: %s is not permitted on a recursive pass: %.80q", name, describeNode(node), node.String())
+
+	switch n := node.(type) {
+	case *parse.TextNode, *parse.CommentNode:
+		return nil
+	case *parse.ActionNode:
+		if n.Pipe == nil || len(n.Pipe.Decl) != 0 || len(n.Pipe.Cmds) != 1 {
+			return notPermitted
+		}
+
+		args := n.Pipe.Cmds[0].Args
+		if len(args) == 1 {
+			if _, ok := args[0].(*parse.StringNode); ok {
+				return nil
+			}
+		}
+
+		// A field chain on an allowed niladic call, e.g. {{ late.Field }}.
+		callee := args[0]
+		if chain, ok := callee.(*parse.ChainNode); ok && len(args) == 1 {
+			callee = chain.Node
+		}
+
+		ident, ok := callee.(*parse.IdentifierNode)
+		if !ok {
+			return notPermitted
+		}
+		if _, ok := t.laterFuncs[ident.Ident]; !ok {
+			return notPermitted
+		}
+
+		for _, arg := range args[1:] {
+			if !isPlainArg(arg) {
+				return notPermitted
+			}
+		}
+
+		return nil
+	default:
+		return notPermitted
+	}
+}
+
+func isPlainArg(arg parse.Node) bool {
+	switch arg.(type) {
+	case *parse.FieldNode, *parse.VariableNode, *parse.DotNode,
+		*parse.StringNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
+		return true
+	default:
+		return false
+	}
+}
+
+func describeNode(node parse.Node) string {
+	switch node.(type) {
+	case *parse.ActionNode:
+		return "this action"
+	case *parse.RangeNode:
+		return "range"
+	case *parse.IfNode:
+		return "if"
+	case *parse.WithNode:
+		return "with"
+	case *parse.TemplateNode:
+		return "template"
+	default:
+		return "this construct"
+	}
 }
 
 // Recurse will let the engine know how many times the template should execute.
