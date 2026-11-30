@@ -2,6 +2,7 @@ package easytemplate_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -97,47 +98,60 @@ func TestEngine_WithLaterPassFuncs(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "6", out)
 
-		_, err = e.TemplateString(context.Background(), "other.stmpl", nil)
-		require.ErrorContains(t, err, "not defined")
+		out, err = e.TemplateString(context.Background(), "other.stmpl", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "{{ early 2 }}", out)
 	})
 }
 
-func TestEngine_WithLaterPassFuncs_RestrictsActions(t *testing.T) {
+func TestEngine_WithLaterPassFuncs_KeepsOtherActionsAsText(t *testing.T) {
 	funcs := map[string]any{
 		"late": func(args ...any) string { return "ok" },
 		"obj":  func() map[string]string { return map[string]string{"Name": "n"} },
 	}
-	later := func(body string) []byte {
-		return []byte("{{- recurse 1 -}}\n" + body)
+	// emit returns a first-pass template that outputs text verbatim on the first pass.
+	emit := func(text string) []byte {
+		escaped := strings.ReplaceAll(text, "{{", "\x00")
+		escaped = strings.ReplaceAll(escaped, "}}", `{{"}}"}}`)
+		escaped = strings.ReplaceAll(escaped, "\x00", `{{"{{"}}`)
+
+		return []byte("{{- recurse 1 -}}\n" + escaped)
 	}
-	open, closing := `{{"{{"}}`, `{{"}}"}}`
 
 	tests := []struct {
-		name    string
-		body    string
-		want    string
-		wantErr bool
+		name string
+		text string
+		want string
 	}{
-		{name: "plain text", body: "hello", want: "hello"},
-		{name: "allowed call with field and literal args", body: open + ` late .Local "a" 1 true ` + closing, want: "ok"},
-		{name: "string literal", body: open + "`x`" + closing, want: "x"},
-		{name: "field chain on allowed call", body: open + "obj.Name" + closing, want: "n"},
-		{name: "field chain on builtin", body: open + "(print 1).Name" + closing, wantErr: true},
-		{name: "range", body: open + "range 3" + closing + "x" + open + "end" + closing, wantErr: true},
-		{name: "if", body: open + "if true" + closing + "x" + open + "end" + closing, wantErr: true},
-		{name: "with", body: open + "with 1" + closing + "x" + open + "end" + closing, wantErr: true},
-		{name: "builtin function", body: open + "len `abcd`" + closing, wantErr: true},
-		{name: "builtin as argument", body: open + "late (print 1)" + closing, wantErr: true},
-		{name: "pipeline", body: open + "`a` | late" + closing, wantErr: true},
-		{name: "variable declaration", body: open + "$x := 1" + closing, wantErr: true},
-		{name: "bare field", body: open + ".Local" + closing, wantErr: true},
-		{name: "define", body: open + "define `t`" + closing + "x" + open + "end" + closing, wantErr: true},
-		{name: "template call", body: open + "template `t`" + closing, wantErr: true},
+		{name: "plain text", text: "hello", want: "hello"},
+		{name: "allowed call with field and literal args", text: `{{ late .Local "a" 1 true }}`, want: "ok"},
+		{name: "allowed call with trim markers", text: "a {{- late -}} b", want: "aokb"},
+		{name: "field chain on allowed call", text: "{{obj.Name}}", want: "n"},
+		{name: "escaped delimiters", text: `{{"{{"}} x {{"}}"}}`, want: "{{ x }}"},
+		{name: "other string literal", text: "{{`x`}}", want: "{{`x`}}"},
+		{name: "field chain on builtin", text: "{{(print 1).Name}}", want: "{{(print 1).Name}}"},
+		{name: "range", text: "{{range 3}}x{{end}}", want: "{{range 3}}x{{end}}"},
+		{name: "if", text: "{{if true}}x{{end}}", want: "{{if true}}x{{end}}"},
+		{name: "with", text: "{{with 1}}x{{end}}", want: "{{with 1}}x{{end}}"},
+		{name: "builtin function", text: "{{len `abcd`}}", want: "{{len `abcd`}}"},
+		{name: "unknown function", text: "{{ nope 1 }}", want: "{{ nope 1 }}"},
+		{name: "builtin as argument", text: "{{late (print 1)}}", want: "{{late (print 1)}}"},
+		{name: "pipeline", text: "{{`a` | late}}", want: "{{`a` | late}}"},
+		{name: "variable declaration", text: "{{$x := 1}}", want: "{{$x := 1}}"},
+		{name: "bare field", text: "{{.Local}}", want: "{{.Local}}"},
+		{name: "define", text: "{{define `t`}}x{{end}}", want: "{{define `t`}}x{{end}}"},
+		{name: "template call", text: "{{template `t`}}", want: "{{template `t`}}"},
+		{name: "comment", text: "a{{/* c */}}b", want: "a{{/* c */}}b"},
+		{name: "unclosed action", text: "a {{ late", want: "a {{ late"},
+		{name: "unclosed string", text: `{{ late "a }}`, want: `{{ late "a }}`},
+		{name: "nested open", text: "{{ {{late}} }}", want: "{{ ok }}"},
+		{name: "closing delimiter inside string", text: `{{ late "}}" }}`, want: "ok"},
+		{name: "lone closing delimiter", text: "a }} b", want: "a }} b"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			files := fstest.MapFS{"t.stmpl": {Data: later(tt.body)}}
+			files := fstest.MapFS{"t.stmpl": {Data: emit(tt.text)}}
 			e := easytemplate.New(
 				easytemplate.WithReadFileSystem(files),
 				easytemplate.WithTemplateFuncs(funcs),
@@ -146,17 +160,13 @@ func TestEngine_WithLaterPassFuncs_RestrictsActions(t *testing.T) {
 			require.NoError(t, e.Init(context.Background(), nil))
 
 			out, err := e.TemplateString(context.Background(), "t.stmpl", nil)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, out)
 		})
 	}
 
 	t.Run("default leaves later passes unrestricted", func(t *testing.T) {
-		files := fstest.MapFS{"t.stmpl": {Data: later(open + "len `abcd`" + closing)}}
+		files := fstest.MapFS{"t.stmpl": {Data: emit("{{len `abcd`}}")}}
 		e := easytemplate.New(easytemplate.WithReadFileSystem(files))
 		require.NoError(t, e.Init(context.Background(), nil))
 

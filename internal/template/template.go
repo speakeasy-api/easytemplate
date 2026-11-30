@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
-	"text/template/parse"
 
 	"github.com/dop251/goja"
 	"github.com/speakeasy-api/easytemplate/internal/utils"
@@ -65,8 +64,9 @@ type Templator struct {
 	// templates read through ReadFunc.
 	FileScriptsOnly bool
 	// LaterPassFuncs, when non-nil, is the complete set of template functions
-	// available on recursive passes after the first. On those passes an action
-	// must be a string literal or a plain call to one of these functions.
+	// available on recursive passes after the first. On those passes only plain
+	// calls to these functions and escaped delimiters are evaluated, any other
+	// action is kept as text.
 	LaterPassFuncs []string
 	contextData    any
 	globalComputed goja.Value
@@ -341,101 +341,6 @@ func (t *Templator) execTemplate(name string, tmplContent string, data any, repl
 	}
 
 	return buf.String(), nil
-}
-
-// parseLaterPass parses the content of a recursive pass and rejects anything
-// other than text, string literals and plain calls to LaterPassFuncs.
-func (t *Templator) parseLaterPass(name, tmplContent string) (*template.Template, error) {
-	trees, err := parse.Parse(name, tmplContent, "", "", t.laterFuncs)
-	if err != nil {
-		return nil, err
-	}
-
-	tree := trees[name]
-	if tree == nil || len(trees) != 1 {
-		return nil, fmt.Errorf("template: %s: template definitions are not permitted on a recursive pass", name)
-	}
-
-	if tree.Root != nil {
-		for _, node := range tree.Root.Nodes {
-			if err := t.checkLaterPassNode(name, node); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return t.laterTemplate.New(name).AddParseTree(name, tree)
-}
-
-func (t *Templator) checkLaterPassNode(name string, node parse.Node) error {
-	notPermitted := fmt.Errorf("template: %s: %s is not permitted on a recursive pass: %.80q", name, describeNode(node), node.String())
-
-	switch n := node.(type) {
-	case *parse.TextNode, *parse.CommentNode:
-		return nil
-	case *parse.ActionNode:
-		if n.Pipe == nil || len(n.Pipe.Decl) != 0 || len(n.Pipe.Cmds) != 1 {
-			return notPermitted
-		}
-
-		args := n.Pipe.Cmds[0].Args
-		if len(args) == 1 {
-			if _, ok := args[0].(*parse.StringNode); ok {
-				return nil
-			}
-		}
-
-		// A field chain on an allowed niladic call, e.g. {{ late.Field }}.
-		callee := args[0]
-		if chain, ok := callee.(*parse.ChainNode); ok && len(args) == 1 {
-			callee = chain.Node
-		}
-
-		ident, ok := callee.(*parse.IdentifierNode)
-		if !ok {
-			return notPermitted
-		}
-		if _, ok := t.laterFuncs[ident.Ident]; !ok {
-			return notPermitted
-		}
-
-		for _, arg := range args[1:] {
-			if !isPlainArg(arg) {
-				return notPermitted
-			}
-		}
-
-		return nil
-	default:
-		return notPermitted
-	}
-}
-
-func isPlainArg(arg parse.Node) bool {
-	switch arg.(type) {
-	case *parse.FieldNode, *parse.VariableNode, *parse.DotNode,
-		*parse.StringNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
-		return true
-	default:
-		return false
-	}
-}
-
-func describeNode(node parse.Node) string {
-	switch node.(type) {
-	case *parse.ActionNode:
-		return "this action"
-	case *parse.RangeNode:
-		return "range"
-	case *parse.IfNode:
-		return "if"
-	case *parse.WithNode:
-		return "with"
-	case *parse.TemplateNode:
-		return "template"
-	default:
-		return "this construct"
-	}
 }
 
 // Recurse will let the engine know how many times the template should execute.

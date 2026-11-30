@@ -80,10 +80,10 @@ func WithFileScriptsOnly() Opt {
 }
 
 // WithLaterPassFuncs sets the complete list of template functions available on
-// recursive passes after the first. On those passes an action must be a string
-// literal or a plain call to one of these functions, anything else is an error.
-// Without this option every template function and action is available on every
-// pass.
+// recursive passes after the first. On those passes only plain calls to these
+// functions and escaped delimiters ({{"{{"}} and {{"}}"}}) are evaluated, any
+// other action is kept as text. Without this option every template function
+// and action is available on every pass.
 func WithLaterPassFuncs(names ...string) Opt {
 	return func(e *Engine) {
 		e.templator.LaterPassFuncs = append([]string{}, names...)

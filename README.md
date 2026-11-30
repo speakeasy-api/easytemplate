@@ -225,8 +225,8 @@ By default every recursive pass behaves like the first: inline scripts are evalu
 engine := easytemplate.New(
   // Only evaluate inline scripts on the first pass of templates read from the file system.
   easytemplate.WithFileScriptsOnly(),
-  // On passes after the first, only these functions are available. An action must be a
-  // string literal or a plain call to one of them, anything else is an error.
+  // On passes after the first, only plain calls to these functions and escaped
+  // delimiters ({{"{{"}} and {{"}}"}}) are evaluated. Any other action is kept as text.
   easytemplate.WithLaterPassFuncs("hello"),
 )
 ```
