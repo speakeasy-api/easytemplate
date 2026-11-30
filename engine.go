@@ -70,6 +70,26 @@ func WithWriteFunc(writeFunc func(string, []byte) error) Opt {
 	}
 }
 
+// WithFileScriptsOnly restricts inline script evaluation to the first pass of
+// templates read from the engine's file system. Templates provided as strings
+// and later recursive passes are rendered without evaluating inline scripts.
+func WithFileScriptsOnly() Opt {
+	return func(e *Engine) {
+		e.templator.FileScriptsOnly = true
+	}
+}
+
+// WithLaterPassFuncs sets the complete list of template functions available on
+// recursive passes after the first. On those passes an action must be a string
+// literal or a plain call to one of these functions, anything else is an error.
+// Without this option every template function and action is available on every
+// pass.
+func WithLaterPassFuncs(names ...string) Opt {
+	return func(e *Engine) {
+		e.templator.LaterPassFuncs = append([]string{}, names...)
+	}
+}
+
 // WithTemplateFuncs allows for providing additional template functions to the engine, available to all templates.
 func WithTemplateFuncs(funcs map[string]any) Opt {
 	return func(e *Engine) {

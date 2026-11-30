@@ -217,6 +217,20 @@ engine := easytemplate.New(
 )
 ```
 
+### Restricting recursive passes
+
+By default every recursive pass behaves like the first: inline scripts are evaluated and every template function is available. Two options narrow this for engines that only need a few functions after the first pass.
+
+```go
+engine := easytemplate.New(
+  // Only evaluate inline scripts on the first pass of templates read from the file system.
+  easytemplate.WithFileScriptsOnly(),
+  // On passes after the first, only these functions are available. An action must be a
+  // string literal or a plain call to one of them, anything else is an error.
+  easytemplate.WithLaterPassFuncs("hello"),
+)
+```
+
 ## Using JavaScript
 
 JavaScript can be used either via inline snippets or by importing scripts from other files.
